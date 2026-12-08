@@ -42,11 +42,8 @@ def recall_candidates(user_vec, item_vec, topk=TOPK):
     return cand, scores
 
 
-def rank_metrics(cand, targets, k=RANK_K):
-    """cand 的每一行必须已经按分数从高到低排好。targets 是 item2idx 空间的索引。
-
-    目标没被召回的样本记 0 分（端到端口径），这样指标才反映真实线上效果。
-    """
+def rank_metric_vectors(cand, targets, k=RANK_K):
+    """Return per-user HR/NDCG/RR so paired bootstrap can reuse them."""
     n = len(targets)
     hit = np.zeros(n)
     ndcg = np.zeros(n)
@@ -60,7 +57,33 @@ def rank_metrics(cand, targets, k=RANK_K):
         if rank <= k:
             hit[i] = 1.0
             ndcg[i] = 1.0 / np.log2(rank + 1)      # 只有一个相关物品，所以 IDCG = 1
+    return hit, ndcg, rr
+
+
+def rank_metrics(cand, targets, k=RANK_K):
+    """端到端均值；目标没被召回的样本记 0。"""
+    hit, ndcg, rr = rank_metric_vectors(cand, targets, k)
     return hit.mean(), ndcg.mean(), rr.mean()
+
+
+def paired_bootstrap(first, second, n_boot=1000, seed=42):
+    """Bootstrap second-first differences on the same users."""
+    rng = np.random.default_rng(seed)
+    n = len(first)
+    diffs = np.empty(n_boot, dtype=np.float64)
+    for index in range(n_boot):
+        sample = rng.integers(0, n, n)
+        diffs[index] = second[sample].mean() - first[sample].mean()
+    lo, hi = np.quantile(diffs, [0.025, 0.975])
+    p_value = min(
+        1.0,
+        2.0 * min(float(np.mean(diffs <= 0)), float(np.mean(diffs >= 0))),
+    )
+    return {
+        "delta": float(second.mean() - first.mean()),
+        "ci95": [float(lo), float(hi)],
+        "p_value": float(p_value),
+    }
 
 
 @torch.no_grad()
@@ -83,8 +106,8 @@ def score_with_din(model, hist, cand, device, batch=BATCH):
                              device=device)                         # [b, topk]
         b = seq.shape[0]
         seq_rep = seq.unsqueeze(1).expand(b, topk, length).reshape(b * topk, length)
-        user_vec, item_vec = model(seq_rep, items.reshape(-1))
-        out[start:end] = (user_vec * item_vec).sum(dim=1).reshape(b, topk).cpu().numpy()
+        score = model(seq_rep, items.reshape(-1))
+        out[start:end] = score.reshape(b, topk).cpu().numpy()
     return out
 
 
@@ -97,7 +120,13 @@ def main():
         default=None,
         help="Optional multi-recall .npz containing fused_candidates and targets.",
     )
+    parser.add_argument("--candidate-key", default="fused_candidates")
+    parser.add_argument("--score-key", default="fused_scores")
     parser.add_argument("--split", choices=("valid", "test"), default="valid")
+    parser.add_argument("--bootstrap", type=int, default=1000)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--output-npz", default=None)
+    parser.add_argument("--output-json", default=None)
     args = parser.parse_args()
 
     emb_dir = os.path.join(_HERE, args.emb_dir)
@@ -115,6 +144,9 @@ def main():
         print(f"找不到排序模型：{ckpt}")
         print("先跑 din.py 训练它。")
         sys.exit(1)
+    if candidate_path is None and args.split != "valid":
+        print("当前向量目录只导出了 valid 向量；test 评估请传入 --candidates。")
+        sys.exit(1)
 
     device = tt.get_device()
     print(f"设备      ：{device}")
@@ -126,6 +158,7 @@ def main():
     print()
 
     item2idx, n_items = tt.build_vocab()
+    candidate_scores = None
     split_df = tt.load_split(args.split)
     pos = split_df[split_df["label"] == 1].reset_index(drop=True)
     if candidate_path is None:
@@ -143,7 +176,13 @@ def main():
         hist = tt.build_history_matrix(pos, item2idx)[keep]
     else:
         candidate_data = np.load(candidate_path)
-        cand = candidate_data["fused_candidates"].astype(np.int64)
+        if args.candidate_key not in candidate_data.files:
+            raise ValueError(f"候选文件缺少 {args.candidate_key}")
+        cand = candidate_data[args.candidate_key].astype(np.int64)
+        if args.score_key in candidate_data.files:
+            candidate_scores = candidate_data[args.score_key].astype(np.float32)
+        else:
+            candidate_scores = np.zeros(cand.shape, dtype=np.float32)
         targets = candidate_data["targets"].astype(np.int64)
         if len(cand) != len(pos) or len(targets) != len(pos):
             raise ValueError(f"融合候选行数与 {args.split} positive rows 不一致")
@@ -170,7 +209,12 @@ def main():
     print()
 
     # ---- 3A. 直接用召回分数排序 ----
-    hr_a, ndcg_a, mrr_a = rank_metrics(cand, targets)
+    hit_a, ndcg_a_values, mrr_a_values = rank_metric_vectors(cand, targets)
+    hr_a, ndcg_a, mrr_a = (
+        hit_a.mean(),
+        ndcg_a_values.mean(),
+        mrr_a_values.mean(),
+    )
 
     # ---- 3B. 用 DIN 重新排序 ----
     print("加载排序模型并对候选打分 ...")
@@ -182,7 +226,12 @@ def main():
     print(f"  打分完成（{time.time() - t0:.1f}s）")
     order = np.argsort(-score_b, axis=1)
     cand_b = np.take_along_axis(cand, order, axis=1)
-    hr_b, ndcg_b, mrr_b = rank_metrics(cand_b, targets)
+    hit_b, ndcg_b_values, mrr_b_values = rank_metric_vectors(cand_b, targets)
+    hr_b, ndcg_b, mrr_b = (
+        hit_b.mean(),
+        ndcg_b_values.mean(),
+        mrr_b_values.mean(),
+    )
     print()
 
     # ---- 4. 对比 ----
@@ -195,7 +244,22 @@ def main():
     print(f"{'差值（B - A）':<26}{hr_b - hr_a:>+10.4f}"
           f"{ndcg_b - ndcg_a:>+12.4f}{mrr_b - mrr_a:>+10.4f}")
     print()
-    print("口径：分母是全部验证集用户，目标没被召回的记 0 分。")
+    print(f"口径：分母是全部 {args.split} 目标，目标没被召回的记 0 分。")
+    print()
+    bootstrap = {
+        "HR@10": paired_bootstrap(hit_a, hit_b, args.bootstrap, args.seed),
+        "NDCG@10": paired_bootstrap(
+            ndcg_a_values, ndcg_b_values, args.bootstrap, args.seed
+        ),
+        "MRR": paired_bootstrap(mrr_a_values, mrr_b_values, args.bootstrap, args.seed),
+    }
+    print(f"配对 bootstrap（DIN - 基线，{args.bootstrap} 次）：")
+    for name, result in bootstrap.items():
+        print(
+            f"  {name}: delta={result['delta']:+.4f}, "
+            f"95% CI=[{result['ci95'][0]:+.4f}, {result['ci95'][1]:+.4f}], "
+            f"p={result['p_value']:.4f}"
+        )
     print()
 
     if in_cand.any():
@@ -206,6 +270,102 @@ def main():
               f"   MRR = {mrr_a_c:.4f}")
         print(f"  B. DIN 重新排序     HR@10 = {hr_b_c:.4f}   NDCG@10 = {ndcg_b_c:.4f}"
               f"   MRR = {mrr_b_c:.4f}")
+
+    grouped_metrics = {}
+    if candidate_path is not None:
+        masks = {}
+        if "item_popularity" in candidate_data.files:
+            item_popularity = candidate_data["item_popularity"].astype(np.int64)
+            popular_items = candidate_data["popular_items"].astype(np.int64)
+            top_n = max(1, int(len(popular_items) * 0.10))
+            head = np.isin(targets, popular_items[:top_n])
+            masks["target_popular_head"] = head
+            masks["target_popular_tail"] = ~head
+        if "history_length" in candidate_data.files:
+            history_length = candidate_data["history_length"].astype(np.int64)
+            masks["history_len_le_5"] = history_length <= 5
+            masks["history_len_gt_5"] = history_length > 5
+        if "user_activity" in candidate_data.files:
+            activity = candidate_data["user_activity"].astype(np.int64)
+            masks["user_activity_le_5"] = activity <= 5
+            masks["user_activity_gt_5"] = activity > 5
+
+        if masks:
+            print("分组端到端指标：")
+            for name, mask in masks.items():
+                if not mask.any():
+                    continue
+                grouped_metrics[name] = {
+                    "samples": int(mask.sum()),
+                    "baseline": {
+                        "HR@10": float(hit_a[mask].mean()),
+                        "NDCG@10": float(ndcg_a_values[mask].mean()),
+                        "MRR": float(mrr_a_values[mask].mean()),
+                    },
+                    "DIN": {
+                        "HR@10": float(hit_b[mask].mean()),
+                        "NDCG@10": float(ndcg_b_values[mask].mean()),
+                        "MRR": float(mrr_b_values[mask].mean()),
+                    },
+                }
+                print(
+                    f"  {name:<28} n={int(mask.sum())} "
+                    f"base_HR={hit_a[mask].mean():.4f} DIN_HR={hit_b[mask].mean():.4f}"
+                )
+            print()
+
+    if args.output_npz:
+        output_path = os.path.abspath(args.output_npz)
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        np.savez(
+            output_path,
+            user_ids=(
+                candidate_data["user_ids"]
+                if candidate_path is not None and "user_ids" in candidate_data.files
+                else np.arange(len(targets), dtype=np.int64)
+            ),
+            targets=targets,
+            base_candidates=cand,
+            base_scores=(
+                candidate_scores
+                if candidate_scores is not None
+                else np.zeros(cand.shape, dtype=np.float32)
+            ),
+            din_candidates=cand_b,
+            din_scores=np.take_along_axis(score_b, order, axis=1),
+            item_popularity=(
+                candidate_data["item_popularity"]
+                if candidate_path is not None and "item_popularity" in candidate_data.files
+                else np.zeros(n_items, dtype=np.int64)
+            ),
+            history_length=(
+                candidate_data["history_length"]
+                if candidate_path is not None and "history_length" in candidate_data.files
+                else np.zeros(len(targets), dtype=np.int32)
+            ),
+        )
+        print(f"精排结果已保存：{output_path}")
+
+    if args.output_json:
+        import json
+
+        output_path = os.path.abspath(args.output_json)
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        with open(output_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "split": args.split,
+                    "candidate_key": args.candidate_key,
+                    "baseline": {"HR@10": hr_a, "NDCG@10": ndcg_a, "MRR": mrr_a},
+                    "DIN": {"HR@10": hr_b, "NDCG@10": ndcg_b, "MRR": mrr_b},
+                    "paired_bootstrap": bootstrap,
+                    "groups": grouped_metrics,
+                },
+                fh,
+                ensure_ascii=False,
+                indent=2,
+            )
+        print(f"指标已保存：{output_path}")
 
 
 if __name__ == "__main__":

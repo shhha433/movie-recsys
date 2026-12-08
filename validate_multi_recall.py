@@ -35,22 +35,34 @@ def validate_candidates(path, n_items):
 
 def validate_hard_negatives(path):
     seen = defaultdict(set)
-    current = None
     total = leaks = 0
     with open(path, newline="", encoding="utf-8") as fh:
-        for row in csv.DictReader(fh):
-            uid = int(row["user_id"])
+        rows = list(csv.DictReader(fh))
+
+    cursor = 0
+    while cursor < len(rows):
+        group = rows[cursor: cursor + 5]
+        if len(group) != 5:
+            raise ValueError("hard-negative 文件末尾存在不完整样本组")
+        positive = group[0]
+        uid = int(positive["user_id"])
+        target = int(positive["target_item_id"])
+        if int(positive["label"]) != 1:
+            raise ValueError(f"第 {cursor + 1} 行应是正样本")
+        history = {int(x) for x in positive["history"].split() if x != "0"}
+        prior = set(seen[uid])
+        for row in group[1:]:
+            if int(row["user_id"]) != uid or int(row["label"]) != 0:
+                raise ValueError("负样本没有紧跟所属正样本，或 label 不是 0")
             item = int(row["target_item_id"])
-            if int(row["label"]) == 1:
-                history = {int(x) for x in row["history"].split() if x != "0"}
-                seen[uid].update(history)
-                current = (uid, item, history)
-            else:
-                if current is None or uid != current[0]:
-                    raise ValueError("negative row does not follow its positive group")
-                total += 1
-                if item in seen[uid] or item == current[1]:
-                    leaks += 1
+            total += 1
+            if item in prior or item in history or item == target:
+                leaks += 1
+        # A positive target is visible only to later groups.
+        seen[uid].update(history)
+        seen[uid].add(target)
+        cursor += 5
+
     if leaks:
         raise ValueError(f"{leaks} hard negatives leak target/history/prior likes")
     print(f"{path}: negatives={total} leaks=0")

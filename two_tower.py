@@ -16,7 +16,9 @@ import torch.nn.functional as F
 # 配置
 # ============================================================
 _HERE = os.path.dirname(os.path.abspath(__file__))                                            # wo
-DATA_DIR = os.path.join(_HERE, "data","processed")
+DATA_DIR = os.path.abspath(
+    os.environ.get("RECSYS_DATA_DIR", os.path.join(_HERE, "data", "processed"))
+)
 MOVIES_PATH = os.path.join(_HERE, "data", "ml-1m", "movies.dat")
 
 MAX_LEN = 20          # history 最多保留最近多少个物品（必须 ≥ MAX_HISTORY，否则会被截断）

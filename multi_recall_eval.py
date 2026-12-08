@@ -21,6 +21,10 @@ def recall_at_k(candidates, targets, k):
     return np.any(values == targets[:, None], axis=1)
 
 
+def rate(hit, mask):
+    return float(hit[mask].mean()) if mask.any() else None
+
+
 def main():
     args = parse_args()
     data = np.load(args.candidates)
@@ -33,6 +37,18 @@ def main():
     }
     item_popularity = data["item_popularity"].astype(np.int64)
     popular_items = data["popular_items"].astype(np.int64)
+    has_history = "history_length" in data.files
+    has_activity = "user_activity" in data.files
+    history_length = (
+        data["history_length"].astype(np.int64)
+        if has_history
+        else np.zeros(len(targets), dtype=np.int64)
+    )
+    user_activity = (
+        data["user_activity"].astype(np.int64)
+        if has_activity
+        else np.zeros(len(targets), dtype=np.int64)
+    )
 
     print(f"rows={len(targets)} k={args.k}")
     hits = {}
@@ -45,7 +61,8 @@ def main():
     union_hit = np.any(union == targets[:, None], axis=1)
     print(
         f"{'union':<12} coverage={union_hit.mean():.6f}  "
-        f"hits={int(union_hit.sum())} channels={len(channels)}"
+        f"hits={int(union_hit.sum())} channels={len(channels)}  "
+        "（每路保留 top-K 后合并去重，衡量候选覆盖，不是统一 top-K Recall）"
     )
 
     print("\n通道独立贡献:")
@@ -89,7 +106,39 @@ def main():
     else:
         print("没有满足冷启动阈值的验证目标。")
 
+    unique_candidate_items = np.unique(fused[fused > 0])
+    catalog_size = max(1, len(item_popularity) - 1)
+    catalog_coverage = len(unique_candidate_items) / catalog_size
     print(f"平均融合候选数: {float((fused > 0).sum(axis=1).mean()):.2f}")
+    print(
+        f"目录覆盖率：{catalog_coverage:.4f} "
+        f"（{len(unique_candidate_items)} / {catalog_size} 个物品）"
+    )
+
+    top_n = max(1, int(len(popular_items) * args.popular_ratio))
+    target_top = np.isin(targets, popular_items[:top_n])
+    history_short = history_length <= 5
+    user_cold = user_activity <= args.cold_threshold
+    groups = {
+        "target_popular_head": target_top,
+        "target_popular_tail": ~target_top,
+    }
+    if has_history:
+        groups["history_len_le_5"] = history_short
+        groups["history_len_gt_5"] = ~history_short
+    if has_activity:
+        groups["user_activity_le_threshold"] = user_cold
+        groups["user_activity_gt_threshold"] = ~user_cold
+    grouped = {}
+    print("\n分组 Recall / 样本数：")
+    for group_name, mask in groups.items():
+        value = rate(hits["fused"], mask)
+        grouped[group_name] = {
+            "samples": int(mask.sum()),
+            "fused_recall": value,
+        }
+        if value is not None:
+            print(f"  {group_name:<28} {value:.6f}  n={int(mask.sum())}")
 
     payload = {
         "rows": int(len(targets)),
@@ -97,6 +146,9 @@ def main():
         "recall": {name: float(hit.mean()) for name, hit in hits.items()},
         "union_coverage": float(union_hit.mean()),
         "popular_share": popular_share,
+        "catalog_coverage": float(catalog_coverage),
+        "unique_candidate_items": int(len(unique_candidate_items)),
+        "groups": grouped,
     }
     out_path = os.path.splitext(args.candidates)[0] + "_metrics.json"
     with open(out_path, "w", encoding="utf-8") as fh:

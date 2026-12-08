@@ -5,10 +5,12 @@ data/
 *.csv
 emb*/
 multi_recall*/
+stability/
 hits@*.npy
 model_din.pt
 model_two_tower.pt
 *.pt
+*.joblib
 
 # ---- Python ----
 __pycache__/

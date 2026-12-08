@@ -1,196 +1,190 @@
-# 多路召回升级说明
+# 多路召回、DIN 精排和排序融合
 
-## 目标
-
-把原来的单路双塔召回升级为：
+## 1. 最终链路
 
 ```text
-Popularity recall
-ItemCF recall
-Two-tower recall
-      ↓
-union + dedup
-      ↓
-RRF fusion
-      ↓
-top-K candidates
-      ↓
-conditional hard negatives
-      ↓
-DIN ranking
+严格时间 train/valid/test
+        ↓
+Popularity + ItemCF + Two-tower，各 top-100
+        ↓
+Union + RRF → top-50
+        ↓
+条件难负样本
+        ↓
+DIN 精排
+        ↓
+RRF 分数与 DIN 分数融合
+        ↓
+最终 top-10
 ```
 
-## 为什么是这三路
+MMR 混排和 learned fusion 保留为对照实验，不是当前相关性最优方案。
 
-| 通道 | 解决的信号 | 与其他通道的互补 |
-| --- | --- | --- |
-| Popularity | 全局稳定偏好、长尾用户兜底 | 双塔和 ItemCF 无法覆盖时仍能返回候选 |
-| ItemCF | 物品共现与局部相似性 | 与用户向量召回的全局泛化互补 |
-| Two-tower | 用户和物品的稠密表示匹配 | 能泛化到未见组合，并可离线向量检索 |
-
-第一版暂不加入 SASRec/GRU4Rec，避免同时引入序列模型训练、显存和调试复杂度。三路链路稳定后，可以再加入序列召回作为第四路。
-
-## 文件
+## 2. 文件职责
 
 | 文件 | 作用 |
 | --- | --- |
-| `recall_channels.py` | 生成三路候选、合并去重、RRF 融合 |
-| `multi_recall_eval.py` | 评估单路、union、融合和冷启动 |
-| `recall_fusion.py` | 在验证集网格搜索 RRF 权重 |
-| `build_hard_negatives.py` | 支持 `--candidates`，从融合候选生成 hard negatives |
-| `rank_eval.py` | 支持 `--candidates`，在融合候选上运行 DIN |
-| `run_all_multi_recall.sh` | 从模型到端到端的一键升级链路 |
+| `recall_channels.py` | 三路候选、Union、RRF，并保存 train channels |
+| `recall_fusion.py` | valid 网格搜索全局 RRF 权重 |
+| `learned_recall_fusion.py` | train 上训练特征感知 fusion |
+| `multi_recall_eval.py` | 单路、Union、分组、热门和冷启动分析 |
+| `build_hard_negatives.py` | 从 train 候选生成条件难负样本 |
+| `din.py` | attention + interaction MLP 精排 |
+| `rank_eval.py` | valid/test 端到端指标和 bootstrap |
+| `blend_rank.py` | valid 选 alpha，融合 RRF 与 DIN |
+| `rerank.py` | DIN 后 MMR 多样性混排 |
+| `run_all_multi_recall.sh` | 完整流水线 |
+| `run_stability.sh` | 多种子、多时间窗口 |
 
-## 数据时间口径
+## 3. 数据规则
 
-- Popularity 只使用训练集。
-- ItemCF 相似度只使用训练集。
-- 验证集和测试集候选不会使用对应 split 内的未来交互。
-- DIN hard negatives 仍排除 target、当前 history 和历史喜欢物品。
+- history 只使用目标事件之前发生的正反馈；
+- valid 可以继承更早 train/valid；
+- test 可以继承 train/valid 和更早 test；
+- target 永不进入自己的 history；
+- 随机负样本使用目标时间前已经出现的低评分事件；
+- negative 排除此前喜欢过的全部物品；
+- `data_manifest.json` 审计目标泄漏、负样本泄漏和目录兜底。
 
-注意：当前 `prepare_data.py` 的 history 是按各 split 内部构造的。更严格的生产式评估应使用“目标事件之前的全部行为”，包括之前的 train/valid 数据。后续升级时应先修正这一点，再重建新 baseline，不能把旧指标和新指标直接混用。
+## 4. 当前召回结果
 
-## 生成候选
+验证集：
 
-已有双塔模型 `emb_mask_genre` 时：
-
-```bash
-python recall_channels.py \
-  --split all \
-  --tower-dir emb_mask_genre \
-  --out-dir multi_recall \
-  --channel-k 100 \
-  --final-k 50
-```
-
-一键运行：
-
-```bash
-./run_all_multi_recall.sh
-```
-
-如果先在验证集搜索权重再生成全部候选：
-
-```bash
-TUNE=1 ./run_all_multi_recall.sh
-```
-
-输出：
-
-```text
-multi_recall/train_candidates.npz
-multi_recall/valid_candidates.npz
-multi_recall/test_candidates.npz
-multi_recall/metadata.json
-```
-
-验证文件包含每一路候选和融合候选：
-
-```text
-popular
-itemcf
-two_tower
-fused_candidates
-fused_scores
-targets
-item_popularity
-popular_items
-```
-
-## 搜索 RRF 权重
-
-先在验证集搜索，不要使用测试集调参：
-
-```bash
-python recall_fusion.py \
-  --candidates multi_recall/valid_candidates.npz \
-  --k 50 \
-  --grid-popular 0,0.25,0.5,1 \
-  --grid-itemcf 0.5,1 \
-  --grid-two-tower 0.25,0.5,1 \
-  --output-json multi_recall/fusion_best.json \
-  --output-candidates multi_recall/valid_candidates_tuned.npz
-```
-
-选定权重后，重新生成三份候选：
-
-```bash
-python recall_channels.py \
-  --split all \
-  --tower-dir emb_mask_genre \
-  --out-dir multi_recall \
-  --weight-popular 0 \
-  --weight-itemcf 1 \
-  --weight-two-tower 0.5
-```
-
-权重只是当前验证集上的结果，不代表所有数据分布通用。
-
-## 评估
-
-```bash
-python multi_recall_eval.py \
-  --candidates multi_recall/valid_candidates.npz \
-  --k 50
-```
-
-必须同时看：
-
-- 单路 Recall@50；
-- Union 覆盖率（所有通道候选合并后的目标覆盖）；
-- 融合 Recall@50；
-- 每路 unique hits；
-- 通道重叠率；
-- 热门候选占比；
-- 冷启动物品 Recall；
-- 平均候选数。
-
-Union coverage 高但 fused Recall 低，说明候选覆盖已经有了，但 RRF 没有把有效候选排到最终 top-K。
-
-## 生成 hard negatives 与 DIN
-
-```bash
-python build_hard_negatives.py \
-  --candidates multi_recall/train_candidates.npz \
-  --out data/processed/train_hard_multi_recall.csv
-
-python din.py \
-  --train-split train_hard_multi_recall \
-  --ckpt-out multi_recall/model_din.pt
-
-python rank_eval.py \
-  --candidates multi_recall/valid_candidates.npz \
-  --ckpt multi_recall/model_din.pt
-```
-
-## 成功标准
-
-1. 所有用户每路最多 `channel_k` 个候选，且无重复；
-2. 每路候选都不含已过滤历史物品；
-3. 融合结果严格由三路候选计算，可逐行复现；
-4. `target` 只用于评估，不用于候选生成；
-5. hard-negative 的 target/history/历史喜欢物品泄漏为 0；
-6. 新增融合召回与 DIN 指标必须来自同一份候选文件；
-7. 同时记录单路、Union 和 Fused，不只看融合总指标。
-
-## 当前实测结果
-
-默认权重 `popular=0.5, itemcf=1.0, two_tower=1.0`，验证集：
-
-| 指标 | 结果 |
+| 通道 | Recall@50 |
 | --- | ---: |
-| Popular Recall@50 | 18.88% |
-| ItemCF Recall@50 | 25.65% |
-| Two-tower Recall@50 | 14.87% |
-| RRF Fused Recall@50 | 25.82% |
-| 三路 Union 覆盖率（每路 top-100） | 51.14% |
-| RRF 直接排序 HR@10 | 8.86% |
-| RRF 候选 + 重训 DIN HR@10 | 7.48% |
+| Popular | 18.853% |
+| ItemCF | 24.712% |
+| Two-tower | 8.579% |
+| RRF | 23.613% |
+| Union coverage | 48.842% |
 
-结论：
+测试集：
 
-- 多路召回显著扩大了候选覆盖；
-- 当前 RRF 融合没有把全部 Union 覆盖转化为最终 top-50；
-- DIN 在融合候选上没有超过 RRF 直接排序，这是需要继续优化的真实负结果。
-- 测试集融合 Recall@50 为 18.82%，RRF 直接排序 HR@10 为 6.28%，DIN 为 5.51%；
-  验证集提升没有等比复现，说明还需要检查数据时间口径和冷启动分布。
+| 通道 | Recall@50 |
+| --- | ---: |
+| Popular | 15.969% |
+| ItemCF | 16.565% |
+| Two-tower | 5.468% |
+| RRF | 16.425% |
+| Union coverage | 39.263% |
+
+Union coverage 是候选覆盖，不是最终 top-50 Recall。通道重复率另用 Jaccard 计算。
+
+## 5. RRF
+
+```text
+RRF(i) = Σ_c w_c / (rrf_k + rank_c(i))
+```
+
+RRF 权重是 valid 上的全局超参数，不是神经网络训练参数。
+
+## 6. learned fusion 实验
+
+learned fusion 用 train 候选训练：
+
+```text
+target = positive
+sampled union candidates = negative
+```
+
+特征包括三路 reciprocal rank、是否出现、通道一致数、热度、history 长度和用户活跃度。
+
+结果：
+
+- valid Recall@50：19.429%
+- test Recall@50：17.167%
+
+它没有超过原始 RRF 的 23.613%/16.425%，因此不作为最终召回融合。
+
+## 7. 条件难负样本
+
+```text
+target 在候选池：从同候选池取 hard negatives
+target 不在候选池：从未交互目录随机兜底
+```
+
+负样本排除 target、history 和此前喜欢过的全部物品。当前训练 hard-negative 共 1,819,384 条，泄漏为 0。
+
+## 8. DIN
+
+```text
+s_t = MLP([h_t, q, h_t-q])
+a_t = softmax(mask(s_t))
+u(q) = Σ_t a_t h_t
+z = concat[u, q, u*q, abs(u-q)]
+score = FinalMLP(z)
+```
+
+旧版最终层是内积；新版改为 interaction MLP。
+
+## 9. 精排结果
+
+| 数据 | 排序 | HR@10 | NDCG@10 | MRR |
+| --- | --- | ---: | ---: | ---: |
+| valid | RRF | 8.547% | 4.289% | 3.699% |
+| valid | DIN | 7.565% | 3.639% | 3.163% |
+| test | RRF | 5.917% | 2.978% | 2.577% |
+| test | DIN | 5.140% | 2.499% | 2.209% |
+
+DIN 单独整体低于 RRF，但在热门/长尾等分组上存在互补。
+
+## 10. RRF-DIN 分数融合
+
+在 valid 上网格搜索：
+
+```text
+alpha = 0.45
+blend = 0.45 * normalize(RRF)
+      + 0.55 * normalize(DIN)
+```
+
+固定 alpha 后 test：
+
+| 数据 | HR@10 | NDCG@10 | MRR |
+| --- | ---: | ---: | ---: |
+| valid | **10.492%** | **5.265%** | **4.353%** |
+| test | **6.886%** | **3.465%** | **2.916%** |
+
+相对 RRF：
+
+```text
+valid HR@10 +1.944pp，95% CI [+1.727, +2.162]pp
+test  HR@10 +0.969pp，95% CI [+0.802, +1.131]pp
+```
+
+运行：
+
+```bash
+python blend_rank.py \
+  --ranked multi_recall/valid_ranked.npz \
+  --tune --step 0.05 \
+  --output-npz multi_recall/valid_blended.npz \
+  --output-json multi_recall/valid_blend_eval.json
+
+python blend_rank.py \
+  --ranked multi_recall/test_ranked.npz \
+  --alpha 0.45 \
+  --output-npz multi_recall/test_blended.npz \
+  --output-json multi_recall/test_blend_eval.json
+```
+
+## 11. MMR 混排负结果
+
+MMR 用 genre similarity 控制重复，并对热门物品加惩罚：
+
+```text
+MMR(i) = λ utility(i)
+       - (1-λ) max_similarity(i, selected)
+       - popularity_penalty * normalized_popularity(i)
+```
+
+当前 `λ=0.75`、`popularity_penalty=0.05` 时 HR/NDCG 均下降，因此只保留为多样性实验。
+
+## 12. 验收
+
+1. `data_manifest.json` 泄漏审计为 0；
+2. hard-negative 每组 1 正 + 4 负；
+3. DIN attention mask 自检通过；
+4. rank eval 同时报告 valid/test；
+5. blend 的 alpha 只在 valid 选择；
+6. MMR、learned fusion 与最终方案分开报告。

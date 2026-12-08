@@ -36,6 +36,12 @@ def parse_args():
     parser.add_argument("--max-rows", type=int, default=0)
     parser.add_argument("--max-itemcf-train-rows", type=int, default=0)
     parser.add_argument("--save-channels", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--save-train-channels",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Keep popular/itemcf/two_tower columns in train_candidates.npz for learned fusion.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
 
@@ -157,6 +163,37 @@ def pad_candidates(candidates, k):
     return result
 
 
+def batch_two_tower_candidates(
+    user_vectors,
+    item_vectors,
+    blocked_rows,
+    channel_k,
+    batch_size=128,
+):
+    """Compute exact top-K in matrix batches instead of one matrix-vector per row."""
+    output = np.full((len(user_vectors), channel_k), -1, dtype=np.int64)
+    for start in range(0, len(user_vectors), batch_size):
+        end = min(start + batch_size, len(user_vectors))
+        scores = user_vectors[start:end] @ item_vectors.T
+        for local_row, row in enumerate(range(start, end)):
+            row_scores = scores[local_row]
+            blocked = blocked_rows[row]
+            if blocked:
+                blocked_idx = np.asarray(
+                    [item - 1 for item in blocked if 0 < item <= len(row_scores)],
+                    dtype=np.int64,
+                )
+                row_scores[blocked_idx] = -np.inf
+            finite = np.flatnonzero(np.isfinite(row_scores))
+            if finite.size == 0:
+                continue
+            k = min(channel_k, finite.size)
+            part = finite[np.argpartition(-row_scores[finite], k - 1)[:k]]
+            part = part[np.argsort(-row_scores[part])]
+            output[row, :k] = part + 1
+    return output
+
+
 def rrf_fuse(channels, weights, rrf_k, final_k, blocked, fallback):
     """Blend ranks with weighted reciprocal-rank fusion."""
     scores = defaultdict(float)
@@ -191,6 +228,7 @@ def build_for_split(
     item_popularity,
     popular_items,
     seed_seen,
+    user_activity,
     args,
     device,
 ):
@@ -213,10 +251,26 @@ def build_for_split(
     fused = np.full((n_rows, args.final_k), -1, dtype=np.int64)
     fused_scores = np.zeros((n_rows, args.final_k), dtype=np.float32)
 
+    blocked_rows = []
     for row in range(n_rows):
         uid = int(user_ids[row])
-        blocked = seen_by_user[uid]
+        blocked = set(seen_by_user[uid])
         blocked.update(int(x) for x in hist[row] if x)
+        blocked_rows.append(blocked)
+        target = int(targets[row])
+        if target > 0:
+            seen_by_user[uid].add(target)
+
+    two_tower_matrix = batch_two_tower_candidates(
+        user_vectors,
+        item_vectors,
+        blocked_rows,
+        args.channel_k,
+    )
+
+    for row in range(n_rows):
+        uid = int(user_ids[row])
+        blocked = blocked_rows[row]
         target = int(targets[row])
 
         popular = []
@@ -244,8 +298,8 @@ def build_for_split(
         else:
             itemcf = np.empty(0, dtype=np.int64)
 
-        tower_scores = user_vectors[row] @ item_vectors.T
-        two_tower = top_indices(tower_scores, args.channel_k, blocked)
+        two_tower = two_tower_matrix[row]
+        two_tower = two_tower[two_tower > 0]
 
         channels = {
             "popular": popular,
@@ -258,10 +312,6 @@ def build_for_split(
         }
         for name, values in padded_channels.items():
             channel_arrays[name][row] = values
-
-        # 正样本是当前目标；下一轮历史才会包含它。
-        if target > 0:
-            seen_by_user[uid].add(target)
 
     weights = {
         "popular": args.weight_popular,
@@ -289,6 +339,11 @@ def build_for_split(
     return {
         "user_ids": user_ids,
         "targets": targets,
+        "history_length": (hist != 0).sum(axis=1).astype(np.int32),
+        "user_activity": np.asarray(
+            [user_activity.get(int(uid), 0) for uid in user_ids],
+            dtype=np.int32,
+        ),
         "fused_candidates": fused,
         "fused_scores": fused_scores,
         "item_popularity": item_popularity,
@@ -326,6 +381,9 @@ def main():
     )
 
     train_seen = collect_user_items(train_df, item2idx)
+    user_activity = (
+        positive_rows(train_df).groupby("user_id").size().astype(int).to_dict()
+    )
     valid_seen = collect_user_items(tt.load_split("valid"), item2idx)
     test_seed = defaultdict(set)
     for source in (train_seen, valid_seen):
@@ -353,10 +411,13 @@ def main():
             item_popularity,
             popular_items,
             seed_seen,
+            user_activity,
             args,
             device,
         )
-        save_channels = args.save_channels and split != "train"
+        save_channels = args.save_channels and (
+            split != "train" or args.save_train_channels
+        )
         if not save_channels:
             for key in ("popular", "itemcf", "two_tower"):
                 data.pop(key, None)
@@ -375,6 +436,7 @@ def main():
             "itemcf": args.weight_itemcf,
             "two_tower": args.weight_two_tower,
         },
+        "save_train_channels": args.save_train_channels,
         "model_config": config,
     }
     with open(os.path.join(_HERE, args.out_dir, "metadata.json"), "w", encoding="utf-8") as fh:

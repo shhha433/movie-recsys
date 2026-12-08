@@ -27,6 +27,8 @@ def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--ckpt", default=DEFAULT_CKPT)
     parser.add_argument("--out", default=out_path)
+    parser.add_argument("--max-rows", type=int, default=MAX_ROWS)
+    parser.add_argument("--seed", type=int, default=SEED)
     parser.add_argument(
         "--candidates",
         default=None,
@@ -108,7 +110,7 @@ def main():
     # 反向表：连续索引 → 原始电影 id。写 csv 必须用原始 id，
     # 否则 din.py 会把索引当成 id 再映射一次，训练数据整体错位。
     idx2item = {v: k for k, v in item2idx.items()}
-    train_df = tt.load_split("train", MAX_ROWS)
+    train_df = tt.load_split("train", args.max_rows or None)
     # prepare_data.py 按用户分组、组内按时间生成正样本；下面依赖这一顺序累计历史偏好。
     pos = train_df[train_df["label"] == 1].reset_index(drop=True)
     print(f"训练集正样本数：{len(pos)}（每个配 {NEG} 个难负样本）")
@@ -140,7 +142,7 @@ def main():
     histories = pos["history"].fillna("").astype(str).to_numpy()
     user_ids = pos["user_id"].to_numpy()
     all_items = np.arange(1, n_items, dtype=np.int64)
-    rng = np.random.default_rng(SEED)
+    rng = np.random.default_rng(args.seed)
     liked_so_far = defaultdict(set)
     n_hard = n_random = 0
 
