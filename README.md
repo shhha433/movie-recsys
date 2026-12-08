@@ -103,7 +103,28 @@ test  HR@10: +0.969pp，95% CI [+0.802, +1.131]pp
 
 这是当前推荐的最终排序方案。
 
-### 3.4 实验性模块
+### 3.4 三种子稳定性
+
+固定 `train_ratio=0.8, valid_ratio=0.1`，分别运行 seed 42/43/44：
+
+| seed | alpha | valid RRF HR@10 | valid blend | test RRF HR@10 | test blend |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 42 | 0.45 | 10.788% | **12.130%** | 7.850% | **8.252%** |
+| 43 | 0.50 | 10.875% | **12.041%** | 7.930% | **8.442%** |
+| 44 | 0.45 | 10.944% | **12.187%** | 7.881% | **8.384%** |
+
+三种子平均增益：
+
+```text
+valid HR@10: +1.250pp
+test  HR@10: +0.472pp
+```
+
+3/3 个 seed 在 valid 和 test 上均为正，说明 RRF-DIN 融合不是 seed 42 的偶然结果。
+
+> `train_ratio=0.75` 的第二个时间窗口仍在运行，尚未计入正式稳定性结论。
+
+### 3.5 实验性模块
 
 - **learned fusion**：valid Recall@50 19.429%，test 17.167%，未超过原始 RRF 的 23.613%/16.425%，不作为最终召回融合。
 - **MMR 混排**：DIN 后加入 genre diversity 和 popularity penalty，会降低 HR/NDCG，作为多样性实验保留，不进入当前点击率最优链路。
@@ -222,7 +243,7 @@ SEED=42 SKIP_CANDIDATES=1 LEARNED=0 RERANK=0 BLEND=1 \
 
 ## 8. 当前局限
 
-- 主要正式结果仍为单一种子、单一 80/10/10 时间窗口。
+- 已完成 seed 42/43/44 的 80/10/10 稳定性验证；第二个 75/10/15 时间窗口尚未完整跑完。
 - learned fusion 是 pointwise 分类，不是 listwise/LambdaRank。
 - MMR 混排降低当前相关性指标，尚未找到同时保持 HR 的多样性参数。
 - 未进行线上 A/B 测试。
@@ -232,7 +253,7 @@ SEED=42 SKIP_CANDIDATES=1 LEARNED=0 RERANK=0 BLEND=1 \
 
 ## 9. 下一步
 
-1. 用多个 seed 和时间窗口验证最终 RRF-DIN blend。
+1. 完成 `train_ratio=0.75` 的第二个时间窗口验证。
 2. 将 learned fusion 和 blend 改为 listwise 排序目标。
 3. 调整 MMR 约束，在可接受 HR 损失内提升多样性和长尾覆盖。
 4. 增加文本、类目层级和用户画像特征。
