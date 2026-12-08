@@ -92,14 +92,24 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--emb-dir", default=DEFAULT_EMB_DIR)
     parser.add_argument("--ckpt", default=DEFAULT_CKPT)
+    parser.add_argument(
+        "--candidates",
+        default=None,
+        help="Optional multi-recall .npz containing fused_candidates and targets.",
+    )
+    parser.add_argument("--split", choices=("valid", "test"), default="valid")
     args = parser.parse_args()
 
     emb_dir = os.path.join(_HERE, args.emb_dir)
     ckpt = os.path.join(_HERE, args.ckpt)
+    candidate_path = os.path.join(_HERE, args.candidates) if args.candidates else None
 
     vec_path = os.path.join(emb_dir, "item_vectors.npy")
-    if not os.path.exists(vec_path):
+    if candidate_path is None and not os.path.exists(vec_path):
         print(f"找不到召回向量目录：{emb_dir}")
+        sys.exit(1)
+    if candidate_path is not None and not os.path.exists(candidate_path):
+        print(f"找不到融合候选文件：{candidate_path}")
         sys.exit(1)
     if not os.path.exists(ckpt):
         print(f"找不到排序模型：{ckpt}")
@@ -108,39 +118,55 @@ def main():
 
     device = tt.get_device()
     print(f"设备      ：{device}")
-    print(f"召回向量  ：{os.path.basename(emb_dir)}")
+    if candidate_path is None:
+        print(f"召回向量  ：{os.path.basename(emb_dir)}")
+    else:
+        print(f"融合候选  ：{os.path.basename(candidate_path)}")
     print(f"排序模型  ：{os.path.basename(ckpt)}")
     print()
 
-    # ---- 1. 读召回层导出的向量 ----
-    item_vec = np.load(os.path.join(emb_dir, "item_vectors.npy")).astype("float32")
-    user_vec = np.load(os.path.join(emb_dir, "valid_user_vectors.npy")).astype("float32")
-    targets = np.load(os.path.join(emb_dir, "valid_targets.npy"))
-    keep = targets > 0                      # 只保留目标物品在词表里的样本
-    user_vec, targets = user_vec[keep], targets[keep]
-    n_items_all = len(item_vec) + 1         # 含 padding 位的物品总数
-
     item2idx, n_items = tt.build_vocab()
-    if n_items != n_items_all:
-        print(f"物品数对不上：向量文件 {n_items_all}，词表 {n_items}。")
-        print("向量可能是在另一份数据上导出的，先重跑 two_tower.py。")
-        sys.exit(1)
+    split_df = tt.load_split(args.split)
+    pos = split_df[split_df["label"] == 1].reset_index(drop=True)
+    if candidate_path is None:
+        # ---- 1. 读召回层导出的向量 ----
+        item_vec = np.load(os.path.join(emb_dir, "item_vectors.npy")).astype("float32")
+        user_vec = np.load(os.path.join(emb_dir, "valid_user_vectors.npy")).astype("float32")
+        targets = np.load(os.path.join(emb_dir, "valid_targets.npy"))
+        keep = targets > 0                      # 只保留目标物品在词表里的样本
+        user_vec, targets = user_vec[keep], targets[keep]
+        n_items_all = len(item_vec) + 1         # 含 padding 位的物品总数
+        if n_items != n_items_all:
+            print(f"物品数对不上：向量文件 {n_items_all}，词表 {n_items}。")
+            print("向量可能是在另一份数据上导出的，先重跑 two_tower.py。")
+            sys.exit(1)
+        hist = tt.build_history_matrix(pos, item2idx)[keep]
+    else:
+        candidate_data = np.load(candidate_path)
+        cand = candidate_data["fused_candidates"].astype(np.int64)
+        targets = candidate_data["targets"].astype(np.int64)
+        if len(cand) != len(pos) or len(targets) != len(pos):
+            raise ValueError(f"融合候选行数与 {args.split} positive rows 不一致")
+        max_item = int(cand[cand > 0].max()) if np.any(cand > 0) else 0
+        if max_item >= n_items:
+            raise ValueError(f"候选最大 item index={max_item} >= n_items={n_items}")
+        hist = tt.build_history_matrix(pos, item2idx)
+        n_items_all = n_items
 
-    # 验证集正样本的历史序列（顺序必须和 valid_targets.npy 一致）
-    valid_df = tt.load_split("valid")
-    pos = valid_df[valid_df["label"] == 1].reset_index(drop=True)
-    hist = tt.build_history_matrix(pos, item2idx)[keep]
-
-    print(f"验证集用户数：{len(targets)}    物品数：{n_items_all}")
+    print(f"{args.split} 用户数：{len(targets)}    物品数：{n_items_all}")
     print()
 
     # ---- 2. 召回 ----
-    t0 = time.time()
-    cand, _ = recall_candidates(user_vec, item_vec)
+    if candidate_path is None:
+        t0 = time.time()
+        cand, _ = recall_candidates(user_vec, item_vec)
+        print(f"召回 top-{TOPK} 完成（{time.time() - t0:.1f}s）")
+    else:
+        print(f"加载融合候选：{cand.shape[0]} 行 × {cand.shape[1]} 列")
     in_cand = (cand == targets[:, None]).any(axis=1)
     ceiling = in_cand.mean()
-    print(f"召回 top-{TOPK} 完成（{time.time() - t0:.1f}s）")
-    print(f"  召回天花板 Recall@{TOPK}  = {ceiling:.4f}    ← 目标物品进候选集的比例")
+    candidate_k = cand.shape[1]
+    print(f"  召回天花板 Recall@{candidate_k}  = {ceiling:.4f}    ← 目标物品进候选集的比例")
     print()
 
     # ---- 3A. 直接用召回分数排序 ----

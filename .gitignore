@@ -4,6 +4,7 @@ data/
 # ---- 训练样本与产物 ----
 *.csv
 emb*/
+multi_recall*/
 hits@*.npy
 model_din.pt
 model_two_tower.pt

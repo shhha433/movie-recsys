@@ -27,6 +27,11 @@ def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--ckpt", default=DEFAULT_CKPT)
     parser.add_argument("--out", default=out_path)
+    parser.add_argument(
+        "--candidates",
+        default=None,
+        help="Optional multi-recall .npz; uses its fused_candidates instead of two-tower-only topK.",
+    )
     return parser.parse_args()
 
 
@@ -87,9 +92,13 @@ def main():
     args = parse_args()
     ckpt = os.path.abspath(args.ckpt)
     out_path = os.path.abspath(args.out)
-    if not os.path.exists(ckpt):
+    candidate_path = os.path.abspath(args.candidates) if args.candidates else None
+    if candidate_path is None and not os.path.exists(ckpt):
         print(f"找不到召回模型：{ckpt}")
         print("先训练对应的双塔模型，再用 --ckpt 指向它。")
+        sys.exit(1)
+    if candidate_path is not None and not os.path.exists(candidate_path):
+        print(f"找不到融合候选文件：{candidate_path}")
         sys.exit(1)
 
     device = tt.get_device()
@@ -104,16 +113,29 @@ def main():
     pos = train_df[train_df["label"] == 1].reset_index(drop=True)
     print(f"训练集正样本数：{len(pos)}（每个配 {NEG} 个难负样本）")
 
-    model, model_config = tt.load_trained_two_tower(ckpt, device)
-    print(f"召回模型配置：{model_config}")
-
-    t0 = time.time()
-    item_vec = get_item_vectors(model, n_items, device)
     hist = tt.build_history_matrix(pos, item2idx)
-    user_vec = get_user_vectors(model, hist, device)
-    print(f"向量算完（{time.time() - t0:.1f}s）：物品 {item_vec.shape}，用户 {user_vec.shape}")
-
     targets = pos["target_item_id"].map(lambda x: item2idx.get(int(x), 0)).to_numpy()
+    candidate_matrix = None
+    if candidate_path is not None:
+        candidate_data = np.load(candidate_path)
+        candidate_matrix = candidate_data["fused_candidates"].astype(np.int64)
+        candidate_targets = candidate_data["targets"].astype(np.int64)
+        if len(candidate_matrix) != len(pos) or not np.array_equal(candidate_targets, targets):
+            raise ValueError(
+                "融合候选与 train positive rows 不对齐；请确认使用 train_candidates.npz"
+            )
+        print(f"使用融合候选：{candidate_path}，shape={candidate_matrix.shape}")
+    else:
+        model, model_config = tt.load_trained_two_tower(ckpt, device)
+        print(f"召回模型配置：{model_config}")
+        t0 = time.time()
+        item_vec = get_item_vectors(model, n_items, device)
+        user_vec = get_user_vectors(model, hist, device)
+        print(
+            f"向量算完（{time.time() - t0:.1f}s）："
+            f"物品 {item_vec.shape}，用户 {user_vec.shape}"
+        )
+
     raw_targets = pos["target_item_id"].astype(int).to_numpy()   # 原始电影 id，写进 csv 用这个
     histories = pos["history"].fillna("").astype(str).to_numpy()
     user_ids = pos["user_id"].to_numpy()
@@ -132,11 +154,14 @@ def main():
 
         for start in range(0, len(pos), CHUNK):
             end = min(start + CHUNK, len(pos))
-            sim = user_vec[start:end] @ item_vec.T              # [b, n_items]
-            part = np.argpartition(-sim, TOPK, axis=1)[:, :TOPK]
-            part_score = np.take_along_axis(sim, part, axis=1)
-            order = np.argsort(-part_score, axis=1)
-            cands = np.take_along_axis(part, order, axis=1) + 1  # 换回 item2idx
+            if candidate_matrix is None:
+                sim = user_vec[start:end] @ item_vec.T              # [b, n_items]
+                part = np.argpartition(-sim, TOPK, axis=1)[:, :TOPK]
+                part_score = np.take_along_axis(sim, part, axis=1)
+                order = np.argsort(-part_score, axis=1)
+                cands = np.take_along_axis(part, order, axis=1) + 1  # 换回 item2idx
+            else:
+                cands = candidate_matrix[start:end]
 
             for i in range(end - start):
                 row = start + i
@@ -150,8 +175,9 @@ def main():
                 liked_items.update(int(x) for x in hist[row] if x != 0)
                 # 只有目标真的被召回了，top-K 才是"和正样本同难度的候选"，才能当难负样本；
                 # 否则 top-K 全是召回模型喜欢的东西，拿来当负样本会把信号教反。
-                if target in set(int(c) for c in cands[i]):
-                    neg_indices = pick_negatives(cands[i], target, liked_items)
+                cand_row = cands[i]
+                if target in set(int(c) for c in cand_row if c > 0):
+                    neg_indices = pick_negatives(cand_row, target, liked_items)
                     if len(neg_indices) < NEG:
                         neg_indices += pick_random(
                             target,

@@ -25,6 +25,10 @@ Recall@50 从 **12.12% 提升到 15.19%**（+3.07pp，配对 bootstrap p<0.001�
 > 两组修正后 hard 数据均为 1,819,384 个负样本，target/history/此前喜欢物品泄漏均为 0；
 > 下文 DIN 与端到端指标均来自修正后重训。
 
+> 多路召回升级代码已加入 `recall_channels.py`、`recall_fusion.py`、
+> `multi_recall_eval.py` 和 `run_all_multi_recall.sh`。详细运行与验收见
+> [`docs/MULTI_RECALL.md`](docs/MULTI_RECALL.md)。
+
 ---
 
 ## 一、数据集
@@ -256,6 +260,48 @@ genres 的主要收益来自**扩大召回覆盖**：被召回目标从 6,840 �
 > 历史长度 3/20 条与训练轮数 3/10 轮是在同一次重建中一起调整的，
 > 不能把全部提升单独归因给其中一项。
 
+### 6.7 多路召回融合实验
+
+新增独立的多路召回链路：
+
+```text
+Popularity recall
+ItemCF recall
+Two-tower recall
+      ↓
+union + deduplicate
+      ↓
+weighted RRF
+      ↓
+top-50 candidates
+```
+
+默认 RRF 权重为 `popular=0.5, itemcf=1.0, two_tower=1.0`，验证集结果：
+
+| 通道 | Recall@50 | 独立命中数 |
+| --- | ---: | ---: |
+| Popularity | 18.88% | 2,661 |
+| ItemCF | 25.65% | 4,093 |
+| Two-tower | 14.87% | 2,738 |
+| RRF 融合 | 25.82% | — |
+| 三路 Union 覆盖率（每路 top-100） | **51.14%** | — |
+
+在融合候选上直接排序的端到端 HR@10 为 **8.86%**、NDCG@10 为 4.45%。
+使用同一批融合候选重新训练 DIN 后，HR@10 为 7.48%，低于直接按 RRF 排序，
+说明当前 DIN 还没有充分利用多路召回的候选结构，这一负结果会保留用于后续分析。
+
+测试集上，融合候选 Recall@50 为 18.82%；RRF 直接排序 HR@10 为 6.28%，
+DIN 重排为 5.51%。测试集结果说明多路融合的主要收益仍需进一步验证，
+不能只根据验证集提升下结论。
+
+运行方式：
+
+```bash
+./run_all_multi_recall.sh
+```
+
+更详细说明见 [`docs/MULTI_RECALL.md`](docs/MULTI_RECALL.md)。
+
 ## 七、目录结构
 
 ```text
@@ -268,6 +314,12 @@ rank_eval.py             端到端：指定召回目录和 DIN checkpoint 后做
 hot_ratio.py             统计召回结果的热门物品占比
 examples/mask_demo.py    mask 机制的最小演示
 run_all.sh               用同一组目录/配置串起完整 6 步
+recall_channels.py       热门 + ItemCF + 双塔候选与 RRF 融合
+recall_fusion.py         在验证集搜索 RRF 权重
+multi_recall_eval.py     单路、Union、融合、冷启动与覆盖分析
+validate_multi_recall.py 候选合法性与 hard-negative 泄漏检查
+run_all_multi_recall.sh  多路召回完整流水线
+docs/MULTI_RECALL.md     多路召回详细说明
 emb_mask_nogenre/        对照组：mask + 无 genres 的向量和 checkpoint
 emb_mask_genre/          最终组：mask + genres 的向量和 checkpoint
 emb_mask_full/           11 月 5 日加入 genres 后的早期探索产物
@@ -310,6 +362,12 @@ python din.py \
 python rank_eval.py \
   --emb-dir emb_mask_genre \
   --ckpt emb_mask_genre/model_din.pt
+
+# 多路召回：使用已有 genres 双塔模型
+./run_all_multi_recall.sh
+
+# 先在验证集搜索 RRF 权重，再跑完整链路
+TUNE=1 ./run_all_multi_recall.sh
 ```
 
 ## 九、实现中的坑

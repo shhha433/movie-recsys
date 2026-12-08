@@ -9,6 +9,8 @@
 #   build_hard_negatives.py   torch numpy pandas
 #   recall_eval.py            numpy faiss-cpu          ← 只到这一行都不 import torch
 #   rank_eval.py              torch numpy              ← 不 import faiss
+#   recall_channels.py        torch numpy scipy      ← 不使用 Faiss
+#   multi_recall_eval.py      numpy
 #
 # ⚠️ torch 和 faiss-cpu 在 macOS 上各带一份 OpenMP，同一个进程里先后使用会
 #    静默崩溃（退出码 134/139、无 Python 报错），加环境变量也无效。
@@ -19,4 +21,5 @@ torch>=2.0
 numpy>=1.26
 pandas>=2.0
 scikit-learn>=1.3
+scipy>=1.10
 faiss-cpu>=1.7
