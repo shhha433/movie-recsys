@@ -103,9 +103,9 @@ test  HR@10: +0.969pp，95% CI [+0.802, +1.131]pp
 
 这是当前推荐的最终排序方案。
 
-### 3.4 三种子稳定性
+### 3.4 两窗口、三种子稳定性
 
-固定 `train_ratio=0.8, valid_ratio=0.1`，分别运行 seed 42/43/44：
+固定 `valid_ratio=0.1`，分别使用 `train_ratio=0.8/0.75` 和 seed 42/43/44：
 
 | seed | alpha | valid RRF HR@10 | valid blend | test RRF HR@10 | test blend |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -113,16 +113,23 @@ test  HR@10: +0.969pp，95% CI [+0.802, +1.131]pp
 | 43 | 0.50 | 10.875% | **12.041%** | 7.930% | **8.442%** |
 | 44 | 0.45 | 10.944% | **12.187%** | 7.881% | **8.384%** |
 
-三种子平均增益：
+`train_ratio=0.75`：
+
+| seed | alpha | valid RRF HR@10 | valid blend | test RRF HR@10 | test blend |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 42 | 0.45 | 10.898% | **12.658%** | 8.589% | **9.250%** |
+| 43 | 0.50 | 11.109% | **12.630%** | 8.754% | **9.368%** |
+| 44 | 0.55 | 11.441% | **13.022%** | 8.856% | **9.586%** |
+
+两个窗口的三种子平均增益：
 
 ```text
-valid HR@10: +1.250pp
-test  HR@10: +0.472pp
+80/10/10: valid +1.250pp，test +0.472pp
+75/10/15: valid +1.621pp，test +0.668pp
+六个 run 合计: valid +1.435pp，test +0.570pp
 ```
 
-3/3 个 seed 在 valid 和 test 上均为正，说明 RRF-DIN 融合不是 seed 42 的偶然结果。
-
-> `train_ratio=0.75` 的第二个时间窗口仍在运行，尚未计入正式稳定性结论。
+6/6 个 run 在 valid 和 test 上均为正，最小增益仍为 valid `+1.166pp`、test `+0.402pp`。RRF-DIN 融合不是 seed 或时间窗口的偶然结果。
 
 ### 3.5 实验性模块
 
@@ -243,7 +250,7 @@ SEED=42 SKIP_CANDIDATES=1 LEARNED=0 RERANK=0 BLEND=1 \
 
 ## 8. 当前局限
 
-- 已完成 seed 42/43/44 的 80/10/10 稳定性验证；第二个 75/10/15 时间窗口尚未完整跑完。
+- 已完成两套时间窗口 × 三个 seed 的稳定性验证。
 - learned fusion 是 pointwise 分类，不是 listwise/LambdaRank。
 - MMR 混排降低当前相关性指标，尚未找到同时保持 HR 的多样性参数。
 - 未进行线上 A/B 测试。
@@ -253,7 +260,6 @@ SEED=42 SKIP_CANDIDATES=1 LEARNED=0 RERANK=0 BLEND=1 \
 
 ## 9. 下一步
 
-1. 完成 `train_ratio=0.75` 的第二个时间窗口验证。
-2. 将 learned fusion 和 blend 改为 listwise 排序目标。
-3. 调整 MMR 约束，在可接受 HR 损失内提升多样性和长尾覆盖。
-4. 增加文本、类目层级和用户画像特征。
+1. 将 listwise 排序目标加入 learned fusion 和 DIN。
+2. 调整 MMR 约束，在可接受 HR 损失内提升多样性和长尾覆盖。
+3. 增加文本、类目层级和用户画像特征。
